@@ -680,7 +680,7 @@ module tb_adaptive_sweep;
     qp2_op(OP_CFG_ACQ, NSAMP, CTRL_SHIFT | 32'd1, 32'd0, 32'd0);
     qp2_op(OP_RUN_KW, 32'd0, 32'd0, KW_MIN, 32'd100);
     run_kw_line(40000, 50000, 1, 2, 0);
-    check_kw("K2 dip", 32'h1001_8a80, 32'h000d_0001, 18, 32'h2106_0e53, 32'h1ff8_ec0b);
+    check_kw("K2 dip", 32'h1002_3280, 32'h0009_0001, 14, 32'he111_3a80, 32'h1ff8_b480);
     qp2_op(OP_CFG_ACQ, NSAMP, CTRL_SHIFT, 32'd0, 32'd0);
 
     qp2_op(OP_CLR_RESULT, 32'd0, 32'd0, 32'd0, 32'd0);

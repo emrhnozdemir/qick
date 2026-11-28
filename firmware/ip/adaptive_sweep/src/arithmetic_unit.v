@@ -17,6 +17,8 @@ module arithmetic_unit(
   input fsub_i,
 
   input [63:0] pmax_i,
+  input dip_i,
+  input [63:0] gb_i,
   input [3:0] noise_shift_i,
   input [31:0] half_i,
   input [3:0] k_i,
@@ -41,7 +43,8 @@ module arithmetic_unit(
   wire [68:0] palu = {1'b0, pa_i} + {1'b0, psub_i ? ~pb_i : pb_i} + {68'd0, psub_i};
   wire [34:0] falu = {1'b0, fa_i} + {1'b0, fsub_i ? ~fb_i : fb_i} + {34'd0, fsub_i};
 
-  wire [63:0] sh_in = (state_i == S_PLAN7) ? {32'd0, half_i} : pmax_i;
+  wire [63:0] sh_in = (state_i == S_PLAN7)          ? {32'd0, half_i} :
+                      (state_i == S_NOISE && dip_i) ? ~gb_i           : pmax_i;
   wire [3:0] sh_amt = (state_i == S_PLAN7) ? k_i : noise_shift_i;
   wire [63:0] sh_out = sh_in >> sh_amt;
 

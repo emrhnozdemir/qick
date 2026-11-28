@@ -148,6 +148,8 @@ module gradient_engine(
     .fb_i(fb),
     .fsub_i(fsub),
     .pmax_i(pmax),
+    .dip_i(dip),
+    .gb_i(gb),
     .noise_shift_i(noise_shift),
     .half_i(half),
     .k_i(k),

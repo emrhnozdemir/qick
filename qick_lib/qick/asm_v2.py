@@ -3011,13 +3011,16 @@ def _s32(val):
 
 def _ratio_scaling(ratio, max_delta):
     """Find the numbers the tProc needs to turn a difference of generator frequency words into readout words.
-    The ALU of the tProc has no multiplier, so the product comes from the ARITH unit (27 x 18 bits, signed):
+    The ALU of the tProc has no multiplier, so the products come from the ARITH unit (27 x 18 bits, signed).
+    One 18-bit ratio word is good to about 3 ppm: the readout would be off by 137 Hz 45 MHz away from the base.
+    So the ratio comes in two parts, (hi + lo / 2**17) / 2**(post + pre), and the readout word is exact to a step:
 
-    ro_delta = ((gen_delta >> pre) * ratio_word) >> post
+    d = gen_delta >> pre, r = gen_delta & (2**pre - 1)
+    ro_delta = round(d * hi / 2**post) + round(d * lo / 2**(post + 17)) [+ round(r * hi / 2**(post + pre)) if pre]
 
     Parameters
     ----------
-    ratio : float
+    ratio : Fraction
         Readout words per generator word
     max_delta : int
         Largest difference of generator words that will be converted
@@ -3025,22 +3028,25 @@ def _ratio_scaling(ratio, max_delta):
     Returns
     -------
     tuple of int
-        ratio_word, pre, post
+        ratio_hi, ratio_lo, pre, post
     """
     # the difference must fit the 27-bit input
     pre = 0
     while (int(max_delta) >> pre) >= 2**26:
         pre += 1
     # the ratio must fit the 18-bit input, and the ALU shifts by 15 bits at most
+    ratio = Fraction(ratio)
     scale = min(17, pre + 15)
     while scale > 0 and abs(round(ratio * 2**scale)) >= 2**17:
         scale -= 1
-    ratio_word = int(round(ratio * 2**scale))
+    ratio_hi = int(round(ratio * 2**scale))
+    # what is left of the ratio, 17 bits further down: at most 2**16, it fits the 18-bit input too
+    ratio_lo = int(round((ratio - Fraction(ratio_hi, 2**scale)) * 2**(scale + 17)))
     post = scale - pre
     # the high word of the product is shifted left by 32-post in two shifts, so post can't be less than 2
-    if pre > 15 or ratio_word == 0 or post < 2 or post > 15:
+    if pre > 15 or ratio_hi == 0 or post < 2 or post > 15:
         raise RuntimeError("the readout frequency can't follow the generator over this window (ratio %g, %d generator words): use a narrower window"%(ratio, max_delta))
-    return ratio_word, pre, post
+    return ratio_hi, ratio_lo, pre, post
 
 class AdaptiveSweep(Macro):
     """Common parts of the frequency searches run by the adaptive_sweep peripheral.
@@ -3051,6 +3057,10 @@ class AdaptiveSweep(Macro):
 
     This is for internal use; user code should use the methods of AdaptiveSweepProgramV2.
     """
+    # the slack (us) that resync() leaves before the first shot of a frequency. QICK's default, 0.05 us, is too short here: from
+    # reading the time to the pulse leaving the dispatcher the tProc needs up to 0.09 us (tb_qick, 2026-11-18), so after a catch-up
+    # the first pulse went out up to 40 ns late while its trigger was on time, and that shot read about 1 % low (board, 2026-11-16)
+    FIRST_SHOT_SLACK = 0.15
     # operations of the peripheral, as firmware/ip/adaptive_sweep/src/adaptive_sweep.v decodes them
     CFG_WINDOW, CFG_ACQ, CFG_GDKW = 0, 1, 2
     START, RUN_KW, CLR_RESULT, REARM, CFG_INTERRUPT = 8, 9, 10, 11, 15
@@ -3114,13 +3124,55 @@ class AdaptiveSweep(Macro):
             asm.inc_reg(dst='w_freq', src=step)
             asm.write_wmem(wave)
 
+    def _ro_word(self, prog, asm, s, gen, ro, tmp, scratch, gen_base, ro_base):
+        # the readout word of a generator word: ro = ro_base + round((gen - gen_base) * ratio), see _ratio_scaling();
+        # tmp and scratch are overwritten
+        asm.alu_reg(dst=tmp, arg1=gen, op='-', arg2=gen_base)
+        if s.ro_pre:
+            asm.alu_reg(dst=tmp, arg1=tmp, op='ASR', arg2=s.ro_pre)
+        self._product(prog, asm, tmp, scratch, s.ro_ratio_hi, s.ro_post, ro, True)
+        self._product(prog, asm, tmp, scratch, s.ro_ratio_lo, s.ro_post + 17, ro, False)
+        if s.ro_pre:
+            # the low bits of the difference that the shift left out
+            asm.alu_reg(dst=tmp, arg1=gen, op='-', arg2=gen_base)
+            asm.alu_reg(dst=tmp, arg1=tmp, op='AND', arg2=2**s.ro_pre - 1)
+            self._product(prog, asm, tmp, scratch, s.ro_ratio_hi, s.ro_post + s.ro_pre, ro, False)
+        asm.alu_reg(dst=ro, arg1=ro, op='+', arg2=ro_base)
+        # clear the flag of the ARITH unit and select the peripheral again (ctrl_clr_arith + cfg_src_qpb)
+        asm.write_reg(dst='s_ctrl', src=0x10005)
+
+    def _product(self, prog, asm, a, b, word, n, acc, first):
+        # acc = round(a * word / 2**n) if first, else acc += it; 2 <= n <= 32; b is overwritten, it takes the word to the ARITH unit
+        asm.write_reg(dst=b, src=word)
+        # the ARITH unit answers in s_core_r1/s_core_r2 like the peripheral: select it (cfg_src_arith) and clear its flag of a
+        # new result (ctrl_clr_arith), then multiply and wait for the flag (bit_arith_new)
+        asm.write_reg(dst='s_ctrl', src=0x10001)
+        asm.asm_inst({'CMD':'ARITH', 'C_OP':'T', 'R1':prog._get_reg(a), 'R2':prog._get_reg(b)})
+        asm.append_macro(WaitStatus(mask=0x0002, test='Z'))
+        # the 64-bit product shifted right by n and rounded: (high << (32-n)) + (((low >> (n-1)) + 1) >> 1), the two parts do not overlap
+        self._shift(asm, acc if first else b, 's_core_r2', 'SL', 32 - n)
+        if not first:
+            asm.alu_reg(dst=acc, arg1=acc, op='+', arg2=b)
+        self._shift(asm, b, 's_core_r1', 'SR', n - 1)
+        asm.alu_reg(dst=b, arg1=b, op='+', arg2=1)
+        asm.alu_reg(dst=b, arg1=b, op='SR', arg2=1)
+        asm.alu_reg(dst=acc, arg1=acc, op='+', arg2=b)
+
+    def _shift(self, asm, dst, src, op, n):
+        # dst = src shifted by n bits; the ALU shifts by 15 bits at most
+        asm.alu_reg(dst=dst, arg1=src, op=op, arg2=min(n, 15))
+        n -= min(n, 15)
+        while n:
+            asm.alu_reg(dst=dst, arg1=dst, op=op, arg2=min(n, 15))
+            n -= min(n, 15)
+
     def _shots(self, prog, asm, s):
         # play the shots of one frequency: the shot of the program, reps times
         reg = prog.add_reg("sweep_shot", allow_reuse=True)
         asm.write_reg(dst=reg, src=0)
         # before this the tProc stepped the frequency or waited for the peripheral, for a time that the timeline does not know:
         # make sure that the first shot is not late
-        asm.resync()
+        asm.resync(self.FIRST_SHOT_SLACK)
         asm.label(s.name + "_shot")
         s.shot = prog._shot()
         asm.extend_macros(s.shot)
@@ -3337,7 +3389,7 @@ class KwSweep(AdaptiveSweep):
             self._place(prog, asm, self, self.grids[-1], self.grids[0])
             asm.write_dmem(addr=self.result_addr + 1, src=gen)
             # the tProc has 16 registers: the search uses those the grids leave free. _place left both words of the winner in
-            # sweep_seek_gen/sweep_seek_ro, the base of the readout words; the high edge goes through sweep_winner, the ratio into sweep_point
+            # sweep_seek_gen/sweep_seek_ro, the base of the readout words; the high edge goes through sweep_winner, the ratio words through sweep_point
             gen_base, ro_base, f_hi, ratio = "sweep_seek_gen", "sweep_seek_ro", "sweep_winner", "sweep_point"
             tmp = prog.add_reg("sweep_tmp", allow_reuse=True)
             asm.alu_reg(dst=f_hi, arg1=gen, op='+', arg2=self.f_hi)
@@ -3356,7 +3408,6 @@ class KwSweep(AdaptiveSweep):
         if not self.grids:
             asm.write_reg(dst=gen_base, src=self.gen_base)
             asm.write_reg(dst=ro_base, src=self.ro_base)
-        asm.write_reg(dst=ratio, src=self.ro_ratio)
         self._set_freq(prog, asm, self.pulse, gen_x0)
         self._set_freq(prog, asm, self.ro_cfg, ro_x0)
         asm.qpb_cmd(self.RUN_KW, gen_x0, 0, self.min_step, self.max_iter)
@@ -3373,24 +3424,7 @@ class KwSweep(AdaptiveSweep):
         asm.qpb_ack()
         # bit 0 of the second word: a frequency is waiting for its shots; if not, ask again
         asm.cond_jump(label=self.name + "_probe", arg1=tmp, test='Z', op='&', arg2=1)
-        # readout word: ro = ro_base + (((gen - gen_base) >> pre) * ratio) >> post
-        asm.alu_reg(dst=tmp, arg1=gen, op='-', arg2=gen_base)
-        if self.ro_pre:
-            asm.alu_reg(dst=tmp, arg1=tmp, op='ASR', arg2=self.ro_pre)
-        # the ARITH unit answers in s_core_r1/s_core_r2 like the peripheral: select it (cfg_src_arith), and the peripheral again after
-        asm.write_reg(dst='s_cfg', src=0x01)
-        asm.asm_inst({'CMD':'ARITH', 'C_OP':'T', 'R1':prog._get_reg(tmp), 'R2':prog._get_reg(ratio)})
-        # wait for bit_arith_new
-        asm.append_macro(WaitStatus(mask=0x0002, test='Z'))
-        # the low word of the 64-bit product shifted right by post: (high << (32-post)) | (low >> post)
-        asm.alu_reg(dst=ro, arg1='s_core_r2', op='SL', arg2=min(15, 32-self.ro_post))
-        if 32-self.ro_post > 15:
-            asm.alu_reg(dst=ro, arg1=ro, op='SL', arg2=32-self.ro_post-15)
-        asm.alu_reg(dst=tmp, arg1='s_core_r1', op='SR', arg2=self.ro_post)
-        asm.alu_reg(dst=ro, arg1=ro, op='OR', arg2=tmp)
-        asm.alu_reg(dst=ro, arg1=ro, op='+', arg2=ro_base)
-        # clear the flag of the ARITH unit and select the peripheral (ctrl_clr_arith + cfg_src_qpb)
-        asm.write_reg(dst='s_ctrl', src=0x10005)
+        self._ro_word(prog, asm, self, gen, ro, tmp, ratio, gen_base, ro_base)
         self._set_freq(prog, asm, self.pulse, gen)
         self._set_freq(prog, asm, self.ro_cfg, ro)
         self._shots(prog, asm, self)
@@ -3401,9 +3435,10 @@ class KwSweep(AdaptiveSweep):
         asm.qpb_wait('new')
         self._result(prog, asm, self, None if self.grids else self.gen_start, status='s_core_r2')
         self._add(prog, asm)
-        asm = AsmV2()
-        self._landing(prog, asm, self)
-        self._add(prog, asm)
+        if self.early_stop:
+            asm = AsmV2()
+            self._landing(prog, asm, self)
+            self._add(prog, asm)
 
 class AdaptiveSweepProgramV2(AveragerProgramV2):
     """Use this class for programs where the adaptive_sweep peripheral searches for a resonance.
@@ -3420,7 +3455,7 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
     * kw: True to start the kw search after the last grid, see kw_sweep(); it needs min_step (MHz) and max_iter.
       With x0 (MHz) instead of steps the search starts from start, x0 and stop.
     * early_stop: True to let the peripheral stop a frequency early, see adaptive_sweep(); n_min, confirm, short_confirm and block_en are optional.
-      The kw search always uses the early stop.
+      It is an option of every search, the kw search included.
     * mean_addr: if given, the program ends by storing the mean I and Q of the winner, as the peripheral holds them, at this address of the data memory (2 words).
 
     For another shot you write _initialize() and _body() as for AveragerProgramV2: the content of your _body() is a shot.
@@ -3428,6 +3463,7 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
 
     * adaptive_sweep(): the peripheral watches a loop that you made with add_loop() and that sweeps the frequency of a pulse.
       This is an ordinary QICK sweep, and acquire() returns the data of all points as usual.
+      With steps, a band, min_step and max_iter it is instead the whole adaptive sweep: one grid per step, then the kw search.
     * coarse_to_fine_sweep(): a grid over a band, then finer grids around the winner of the grid before. You can declare several.
     * kw_sweep(): a search where the peripheral picks every frequency, optionally after coarse-to-fine grids. You can declare several.
 
@@ -3439,7 +3475,8 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
       The tProc steps the frequency there, or waits for the peripheral, for a time that the timeline does not know:
       between two grids of coarse_to_fine_sweep() it walks the grid before to find its winner, and in kw_sweep() it gets every frequency from the peripheral.
       So the first shot of a frequency can come later than final_delay after the shot before it, but the shots of one frequency keep their spacing.
-    * The peripheral can skip shots (early stop, kw search). Such a program has no fixed number of shots: run it with run_rounds() (acquire() will refuse), and its end is counted on the second tProc counter.
+    * With the early stop the peripheral can skip shots, and in a kw search it decides how many frequencies it measures.
+      Such a program has no fixed number of shots: run it with run_rounds() (acquire() will refuse), and its end is counted on the second tProc counter.
     * get_sweep_result() reads the answer of the peripheral.
 
     The threshold of the early stop and the tolerance of its block test are registers of the peripheral: set them with its driver before running the program.
@@ -3486,8 +3523,9 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
         for ro in self.ro_chs.values():
             ro['trigs'] //= self.n_shots
         stages = self._stages()
-        if any([s.early_stop for s in stages]):
-            # the number of shots is not known: the program is complete when the second counter says so
+        if any([s.early_stop or isinstance(s, KwSweep) for s in stages]):
+            # the number of shots is not known (the early stop skips shots, a kw search decides how many frequencies it measures):
+            # the program is complete when the second counter says so
             self.setup_counter(counter_addr=self.DONE_ADDR, loop_dims=[1])
         else:
             # the data shape: every point of every grid, reps shots each
@@ -3527,7 +3565,7 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
             # no data is read, but the peripheral gets its shots from the averaging buffer, so the buffer must run
             self.config_bufs(self.acquire_params['soc'], enable_avg=True, enable_buf=False)
         elif self.counter_addr == self.DONE_ADDR:
-            raise RuntimeError("the peripheral can skip shots in this program (early stop or kw search), so there is no fixed set of shots to acquire: use run_rounds()")
+            raise RuntimeError("this program has no fixed number of shots (early stop or kw search), so there is no fixed set of shots to acquire: use run_rounds()")
         super().prepare_round()
 
     def _stages(self):
@@ -3601,8 +3639,16 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
                     short_confirm=short_confirm, block_en=block_en, record_points=early_stop and record_points,
                     sweep_id=len([s for s in self._stages() if s.early_stop]))
 
-    def adaptive_sweep(self, loop, pulse, ro_ch=None, mode="peak", early_stop=False, n_min=0, confirm=None, short_confirm=False, block_en=False, record_points=True, result_addr=0, points_addr=None):
-        """Let the adaptive_sweep peripheral watch a loop that sweeps the frequency of a pulse.
+    def adaptive_sweep(self, loop, pulse, ro_ch=None, mode="peak", early_stop=False, n_min=0, confirm=None, short_confirm=False, block_en=False, record_points=True, result_addr=0, points_addr=None,
+                       ro_cfg=None, start=None, stop=None, steps=None, windows=None, min_step=None, max_iter=None):
+        """Declare an adaptive sweep, in one of two ways.
+
+        With steps (grid mode) it is the adaptive sweep of a band: one grid per step, a coarse-to-fine tuning as in coarse_to_fine_sweep(),
+        and then the kw search from the winner of the last grid, as in kw_sweep(). The number of steps is the number of grids:
+        one step is one grid over the band and then the kw search, two steps are a two-step coarse-to-fine tuning and then the kw search.
+        The grid mode needs ro_cfg, start, stop, steps, min_step and max_iter; ro_ch, record_points and points_addr are not used.
+
+        Without steps (loop mode) the adaptive_sweep peripheral watches a loop that sweeps the frequency of a pulse.
         You make the sweep in the QICK way: add_loop() for the loop, and a QickSweep1D on that loop as the frequency of the pulse (and of the readout config, if the readout follows the pulse).
         The loop must be the only loop of the program.
         The peripheral averages the reps shots of every point and keeps the best point; the program runs as it would without the peripheral.
@@ -3614,7 +3660,8 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
         Parameters
         ----------
         loop : str
-            Name of the loop, as used in add_loop() and in the sweep. This is also the name of the sweep in get_sweep_result().
+            Loop mode: name of the loop, as used in add_loop() and in the sweep. Grid mode: name of the sweep.
+            This is also the name of the sweep in get_sweep_result().
         pulse : str
             Name of the pulse with the swept frequency (as used in add_pulse())
         ro_ch : int
@@ -3637,7 +3684,30 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
             Data memory address of the result block (4 words).
         points_addr : int
             Data memory address of the per-point records (one word per point). The default is right after the result block.
+        ro_cfg : str
+            Grid mode: name of the readout config that follows the pulse (as used in add_readoutconfig())
+        start : float
+            Grid mode: low edge of the band (MHz)
+        stop : float
+            Grid mode: high edge of the band (MHz)
+        steps : list of float
+            Grid mode: the frequency step of each grid (MHz), decreasing. The number of steps is the number of grids before the kw search.
+        windows : list of float
+            Grid mode: half-width of each grid after the first (MHz), see coarse_to_fine_sweep()
+        min_step : float
+            Grid mode: the kw search ends when both sides are within this distance of the best point (MHz), see kw_sweep()
+        max_iter : int
+            Grid mode: largest number of frequencies the kw search measures after its start points, see kw_sweep()
         """
+        if steps is not None:
+            missing = [k for k, v in (("ro_cfg", ro_cfg), ("start", start), ("stop", stop), ("min_step", min_step), ("max_iter", max_iter)) if v is None]
+            if missing:
+                raise RuntimeError("adaptive_sweep() with steps (grid mode) needs %s"%(", ".join(missing)))
+            self.kw_sweep(loop, pulse, ro_cfg, start, stop, min_step, max_iter, steps=steps, windows=windows, mode=mode, early_stop=early_stop,
+                          n_min=n_min, confirm=confirm, short_confirm=short_confirm, block_en=block_en, result_addr=result_addr)
+            return
+        if any(v is not None for v in (ro_cfg, start, stop, windows, min_step, max_iter)):
+            raise RuntimeError("adaptive_sweep(): ro_cfg, start, stop, windows, min_step and max_iter belong to the grid mode, which needs steps")
         if ro_ch is None:
             if len(self.ro_chs) != 1:
                 raise RuntimeError("this program declares %d readouts: say with ro_ch which one feeds the peripheral"%(len(self.ro_chs)))
@@ -3728,13 +3798,13 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
         ro_q = self.soccfg.calc_fstep_int(rocfg, [gencfg]) * (-1 if self.FLIP_DOWNCONVERSION else 1)
         return stages, dict(gen_limit=_s32(gen_limit), ro_limit=_s32(ro_limit), gen_span=gen_limit - gen_start, gen_q=int(gen_q), ro_q=int(ro_q))
 
-    def kw_sweep(self, name, pulse, ro_cfg, start, stop, min_step, max_iter, n_points=None, x0=None, steps=None, windows=None, mode="peak", n_min=0, confirm=None, short_confirm=False, block_en=False, result_addr=0):
+    def kw_sweep(self, name, pulse, ro_cfg, start, stop, min_step, max_iter, n_points=None, x0=None, steps=None, windows=None, mode="peak", early_stop=False, n_min=0, confirm=None, short_confirm=False, block_en=False, result_addr=0):
         """Declare a search where the peripheral picks every frequency (the border search of the adaptive_sweep peripheral).
         The peripheral first measures a grid of n_points from start to stop, or the three frequencies start, x0 and stop,
         or, with steps, the grids of a coarse-to-fine tuning, the last of which is the first grid of the search.
         The best of these and its two neighbours are the border of the search.
         Then it measures one frequency at a time inside the border and narrows it, until both sides are within min_step of the best frequency.
-        Every frequency is measured with the early stop, with at most reps shots.
+        Every frequency is measured with reps shots, or fewer with the early stop.
 
         The pulse and the readout config must be declared before this, each with one waveform frequency (any value: the search rewrites it).
         The tProc gets each frequency as a generator word and computes the readout word from it.
@@ -3764,14 +3834,14 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
             placed by the tProc around the winner of the grid before it while the program runs.
             [25] is a grid over the band with a 25 MHz step, as with n_points; [25, 5] first measures that grid,
             then searches inside +/-25 MHz of its winner, starting from a 5 MHz grid.
-            Every grid is measured with the early stop, as the search.
-        mode, n_min, confirm, short_confirm, block_en :
+            The grids use the options of the search (mode and the early stop).
+        mode, early_stop, n_min, confirm, short_confirm, block_en :
             See adaptive_sweep().
         result_addr : int
             Data memory address of the result block (4 words). With steps, the result blocks of the grids come first.
         """
         gen_ch, ro_ch = self.pulses[pulse].ch_mgr.ch, self.pulses[ro_cfg].ch_mgr.ch
-        opts = self._sweep_options(name, ro_ch, mode, True, n_min, confirm, short_confirm, block_en, False)
+        opts = self._sweep_options(name, ro_ch, mode, early_stop, n_min, confirm, short_confirm, block_en, False)
         if [n_points, x0, steps].count(None) != 2:
             raise RuntimeError("a kw search starts from a grid (give n_points), from start, x0 and stop (give x0), or after coarse-to-fine grids (give steps)")
         grids, band = [], {}
@@ -3814,12 +3884,12 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
             gen_base, ro_base = self._sweep_words(pulse, f_mid, f_mid, 1)[0], self._sweep_words(ro_cfg, f_mid, f_mid, 1)[0]
             max_delta = max(gen_base - f_lo, f_hi - gen_base)
         gencfg, rocfg = self.soccfg['gens'][gen_ch], self.soccfg['readouts'][ro_ch]
-        ratio = self.soccfg.calc_fstep_int(rocfg, [gencfg]) / self.soccfg.calc_fstep_int(gencfg, [rocfg])
+        ratio = Fraction(self.soccfg.calc_fstep_int(rocfg, [gencfg]), self.soccfg.calc_fstep_int(gencfg, [rocfg]))
         if self.FLIP_DOWNCONVERSION: ratio *= -1
-        ro_ratio, ro_pre, ro_post = _ratio_scaling(ratio, max_delta)
+        ro_ratio_hi, ro_ratio_lo, ro_pre, ro_post = _ratio_scaling(ratio, max_delta)
         sweep = KwSweep(name=name, pulse=pulse, ro_cfg=ro_cfg, n_points=n_points, gen_start=_s32(gen_start), gen_step=gen_step,
                         f_lo=_s32(f_lo), f_hi=_s32(f_hi), gen_x0=_s32(gen_x0), ro_x0=_s32(ro_x0), min_step=gen_min, max_iter=max_iter,
-                        gen_base=_s32(gen_base), ro_base=_s32(ro_base), ro_ratio=ro_ratio, ro_pre=ro_pre, ro_post=ro_post,
+                        gen_base=_s32(gen_base), ro_base=_s32(ro_base), ro_ratio_hi=ro_ratio_hi, ro_ratio_lo=ro_ratio_lo, ro_pre=ro_pre, ro_post=ro_post,
                         result_addr=result_addr, grids=grids, **band, **opts)
         if grids:
             # its grids and the search, in the order the tProc runs them
@@ -3900,14 +3970,13 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
         self.add_pulse(ch=cfg['gen_ch'], name="probe", ro_ch=cfg['ro_ch'], style="const", length=cfg['pulse_len'], freq=cfg['start'], phase=0, gain=cfg['gain'])
         self.add_readoutconfig(ch=cfg['ro_ch'], name="ro", freq=cfg['start'], gen_ch=cfg['gen_ch'])
         kw = cfg.get('kw', False)
-        # the kw search always uses the early stop
-        early_stop = kw or cfg.get('early_stop', False)
+        early_stop = cfg.get('early_stop', False)
         opts = {k: cfg[k] for k in ['windows', 'mode'] if k in cfg}
         if early_stop:
             opts.update({k: cfg[k] for k in ['n_min', 'confirm', 'short_confirm', 'block_en'] if k in cfg})
         if kw:
             self.kw_sweep("sweep", pulse="probe", ro_cfg="ro", start=cfg['start'], stop=cfg['stop'], min_step=cfg['min_step'], max_iter=cfg['max_iter'],
-                          steps=cfg.get('steps'), x0=cfg.get('x0'), **opts)
+                          steps=cfg.get('steps'), x0=cfg.get('x0'), early_stop=early_stop, **opts)
         else:
             self.coarse_to_fine_sweep("sweep", pulse="probe", ro_cfg="ro", start=cfg['start'], stop=cfg['stop'], steps=cfg['steps'], early_stop=early_stop, **opts)
 
@@ -3956,7 +4025,7 @@ class AdaptiveSweepProgramV2(AveragerProgramV2):
             self.append_macro(sweep)
             self.open_loop(count, name=name)
             # the tProc has just stepped the frequency (or started the peripheral): make sure that the first shot of this point is not late
-            self.resync()
+            self.resync(AdaptiveSweep.FIRST_SHOT_SLACK)
             if before is not None: self.extend_macros(before)
             self.open_loop(self.reps, name="reps")
             sweep.shot = self._shot()
