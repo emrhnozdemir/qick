@@ -1,13 +1,22 @@
-`timescale 1ns / 1ps
+`timescale 1ns / 1fs
 
 module tb_amplitude_calculator;
-
-  localparam CLKP = 2;
 
   reg clk = 1'b0;
   reg rst_n;
 
-  always #(CLKP / 2) clk = ~clk;
+  // clk_core of the RFSoC 4x2 build at its nominal 204.8 MHz (HWH): period 1000/204.8 = 4.8828125 ns.
+  // Edge n is at n * 9765625/4 fs (n half periods), rounded to the 1 fs grid: the period is exact on
+  // average and the rounding (at most 0.5 fs per edge) does not add up.
+  initial begin : clk_gen
+    longint n;
+    n = 0;
+    forever begin
+      n = n + 1;
+      #(((n * 9765625 + 2) / 4 - ((n - 1) * 9765625 + 2) / 4) * 1fs);
+      clk = ~clk;
+    end
+  end
 
   reg s_axis_tvalid;
   reg s_axis_tready;

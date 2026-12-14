@@ -41,9 +41,9 @@ module step_planner(
   output [31:0] width_o
 );
 
-  localparam S_SEEN = 5'd7, S_WIDTH = 5'd11, S_PLAN0 = 5'd12, S_PLAN1 = 5'd13,
-             S_PLAN2 = 5'd14, S_PLAN3 = 5'd15, S_PLAN4 = 5'd16, S_PLAN5 = 5'd17,
-             S_PLAN6 = 5'd18, S_PLAN7 = 5'd19, S_PLAN8 = 5'd20, S_PLAN9 = 5'd21;
+  localparam S_SEEN = 5'd6, S_WIDTH = 5'd8, S_PLAN0 = 5'd9, S_PLAN1 = 5'd10,
+             S_PLAN2 = 5'd11, S_PLAN3 = 5'd12, S_PLAN4 = 5'd13, S_PLAN5 = 5'd14,
+             S_PLAN6 = 5'd15, S_PLAN7 = 5'd16, S_PLAN8 = 5'd17, S_PLAN9 = 5'd18;
 
   reg [31:0] step;
   reg [31:0] min_step;

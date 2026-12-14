@@ -934,8 +934,8 @@ class Adaptive_Sweep(SocIP):
     ABI = 5
 
     # state names of the kw search (view 1 bits 16:12, view 0 bits 18:14) and its last decision (view 1 bits 23:21)
-    ENGINE_STATES = ['IDLE', 'PRESENT', 'MEASURE', 'PMAX', 'GRID1', 'GRID2',
-                     'GRID_END', 'SEEN', 'NOISE', 'BAR', 'BETTER', 'WIDTH',
+    ENGINE_STATES = ['IDLE', 'PRESENT', 'MEASURE', 'GRID1', 'GRID2',
+                     'GRID_END', 'SEEN', 'BETTER', 'WIDTH',
                      'PLAN0', 'PLAN1', 'PLAN2', 'PLAN3', 'PLAN4', 'PLAN5',
                      'PLAN6', 'PLAN7', 'PLAN8', 'PLAN9', 'GO', 'DONE']
     ENGINE_DECISIONS = ['NONE', 'GRID', 'BETTER', 'BORDER', 'CONVERGED',

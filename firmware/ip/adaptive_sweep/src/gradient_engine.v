@@ -55,9 +55,9 @@ module gradient_engine(
   wire [6:0] enc_pos;
   wire enc_zero;
   wire [67:0] acc;
-  wire [66:0] t;
+  wire [63:0] t;
 
-  wire [63:0] p, g, pmax, worst;
+  wire [63:0] g, worst;
   wire [31:0] lo, b, hi;
   wire [63:0] gl, gb, gh;
   wire [31:0] target;
@@ -90,9 +90,7 @@ module gradient_engine(
     .cap_i(cap),
     .pless_i(pless),
     .fless_i(fless),
-    .p_i(p),
     .g_i(g),
-    .pmax_i(pmax),
     .worst_i(worst),
     .gl_i(gl),
     .gb_i(gb),
@@ -147,9 +145,9 @@ module gradient_engine(
     .fa_i(fa),
     .fb_i(fb),
     .fsub_i(fsub),
-    .pmax_i(pmax),
     .dip_i(dip),
     .gb_i(gb),
+    .worst_i(worst),
     .noise_shift_i(noise_shift),
     .half_i(half),
     .k_i(k),
@@ -182,9 +180,7 @@ module gradient_engine(
     .enc_pos_i(enc_pos[3:0]),
     .side_i(side),
     .stop_i(stop),
-    .p_o(p),
     .g_o(g),
-    .pmax_o(pmax),
     .worst_o(worst),
     .lo_o(lo),
     .b_o(b),

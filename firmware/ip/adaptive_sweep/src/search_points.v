@@ -22,9 +22,7 @@ module search_points(
   input side_i,
   input stop_i,
 
-  output [63:0] p_o,
   output [63:0] g_o,
-  output [63:0] pmax_o,
   output [63:0] worst_o,
   output [31:0] lo_o,
   output [31:0] b_o,
@@ -40,8 +38,8 @@ module search_points(
   output dip_o
 );
 
-  localparam S_MEASURE = 5'd2, S_PMAX = 5'd3, S_GRID1 = 5'd4, S_GRID2 = 5'd5,
-             S_GRID_END = 5'd6, S_SEEN = 5'd7, S_BETTER = 5'd10, S_GO = 5'd22;
+  localparam S_MEASURE = 5'd2, S_GRID1 = 5'd3, S_GRID2 = 5'd4, S_GRID_END = 5'd5,
+             S_SEEN = 5'd6, S_BETTER = 5'd7, S_GO = 5'd19;
 
   reg dip;
   reg grid_mode;
@@ -53,7 +51,6 @@ module search_points(
   reg [31:0] target;
   reg [15:0] idx;
   reg [63:0] p;
-  reg [63:0] pmax;
   reg [63:0] worst;
 
   reg [31:0] lo, b, hi;
@@ -77,7 +74,6 @@ module search_points(
       target <= 0;
       idx <= 0;
       p <= 0;
-      pmax <= 0;
       worst <= 0;
       lo <= 0;
       b <= 0;
@@ -98,7 +94,6 @@ module search_points(
         f_hi <= f_hi_i;
         target <= (n_points_i >= 16'd2) ? start_freq_i : f_lo_i;
         idx <= 0;
-        pmax <= 0;
         worst <= 64'hFFFFFFFFFFFFFFFF;
         need_right <= 0;
         seen <= 0;
@@ -107,10 +102,6 @@ module search_points(
           S_MEASURE:
             if (amp_valid_i)
               p <= amp_data_i;
-
-          S_PMAX:
-            if (pless_i)
-              pmax <= p;
 
           S_GRID1: begin
             noise_shift <= enc_pos_i;
@@ -178,9 +169,7 @@ module search_points(
     end
   end
 
-  assign p_o = p;
   assign g_o = g;
-  assign pmax_o = pmax;
   assign worst_o = worst;
   assign lo_o = lo;
   assign b_o = b;

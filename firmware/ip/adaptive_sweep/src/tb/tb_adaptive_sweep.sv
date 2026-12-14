@@ -1,4 +1,4 @@
-`timescale 1ns / 1ps
+`timescale 1ns / 1fs
 
 module tb_adaptive_sweep;
 
@@ -78,6 +78,8 @@ module tb_adaptive_sweep;
     else if (interrupt_o) block_irq_count <= block_irq_count + 1;
   end
 
+`ifdef ASYNC_AXI_CLK
+  // extra case, not the board: unrelated clocks (clk 5 ns, s_axi_aclk 8 ns) for the register bank synchronizers
   initial begin
     clk = 1'b0;
     forever #2.5 clk = ~clk;
@@ -87,6 +89,23 @@ module tb_adaptive_sweep;
     s_axi_aclk = 1'b0;
     forever #4.0 s_axi_aclk = ~s_axi_aclk;
   end
+`else
+  // RFSoC 4x2 build: clk and s_axi_aclk are both clk_core, one clock at the nominal 204.8 MHz (HWH):
+  // period 1000/204.8 = 4.8828125 ns. Edge n is at n * 9765625/4 fs (n half periods), rounded to the
+  // 1 fs grid: the period is exact on average and the rounding (at most 0.5 fs per edge) does not add up.
+  initial begin : clk_core_gen
+    longint n;
+    clk = 1'b0;
+    s_axi_aclk = 1'b0;
+    n = 0;
+    forever begin
+      n = n + 1;
+      #(((n * 9765625 + 2) / 4 - ((n - 1) * 9765625 + 2) / 4) * 1fs);
+      clk = ~clk;
+      s_axi_aclk = ~s_axi_aclk;
+    end
+  end
+`endif
 
   adaptive_sweep dut (
     .clk           (clk),
@@ -667,9 +686,9 @@ module tb_adaptive_sweep;
     search_before = search_valid_cnt;
     qp2_op(OP_RUN_KW, 32'd0, 32'd0, KW_MIN, 32'd100);
     run_kw_line(60000, 1000, 0, 2, 0);
-    check_kw("K1 peak between grid points", 32'h1001_8a80, 32'h000b_0001, 16, 32'h0101_1653, 32'h1ff8_140b);
+    check_kw("K1 peak between grid points", 32'h1002_5072, 32'h000a_0001, 15, 32'hf113_eaf5, 32'h0ff8_32b9);
     check32("K1 grid path stayed idle", grid_valid_cnt - grid_before, 32'd0);
-    check32("K1 search path saw every probe", search_valid_cnt - search_before, 32'd16);
+    check32("K1 search path saw every probe", search_valid_cnt - search_before, 32'd15);
     qp2_op(OP_CLR_RESULT, 32'd0, 32'd0, 32'd0, 32'd0);
     qp2_op(OP_GET_STATUS, 32'd0, 32'd0, 32'd0, 32'd0);
     check32("K1 status dest", {31'd0, qtag_dt1_o[11]}, 32'd1);
@@ -680,7 +699,7 @@ module tb_adaptive_sweep;
     qp2_op(OP_CFG_ACQ, NSAMP, CTRL_SHIFT | 32'd1, 32'd0, 32'd0);
     qp2_op(OP_RUN_KW, 32'd0, 32'd0, KW_MIN, 32'd100);
     run_kw_line(40000, 50000, 1, 2, 0);
-    check_kw("K2 dip", 32'h1002_3280, 32'h0009_0001, 14, 32'he111_3a80, 32'h1ff8_b480);
+    check_kw("K2 dip", 32'h1002_4f60, 32'h0009_0001, 14, 32'he112_33e0, 32'h1ffb_bde0);
     qp2_op(OP_CFG_ACQ, NSAMP, CTRL_SHIFT, 32'd0, 32'd0);
 
     qp2_op(OP_CLR_RESULT, 32'd0, 32'd0, 32'd0, 32'd0);
@@ -695,7 +714,7 @@ module tb_adaptive_sweep;
     qp2_op(OP_CLR_RESULT, 32'd0, 32'd0, 32'd0, 32'd0);
     qp2_op(OP_RUN_KW, KW_F0 + 3 * KW_GAM, 32'd0, KW_MIN, 32'd100);
     run_kw_line(60000, 1000, 0, 2, 0);
-    check_kw("K5 start from f_lo, x0, f_hi", 32'h1002_ff03, 32'h000d_0001, 16, 32'hfff5_f844, 32'h01be_ba0e);
+    check_kw("K5 start from f_lo, x0, f_hi", 32'h1002_4fd4, 32'h000d_0001, 16, 32'hffdc_cfb9, 32'h1e49_3277);
 
     qp2_op(OP_CFG_WINDOW, KW_GRID, KW_STEP, 32'd1, 32'd1);
     qp2_op(OP_CLR_RESULT, 32'd0, 32'd0, 32'd0, 32'd0);
@@ -889,8 +908,8 @@ module tb_adaptive_sweep;
     block_irq_before = block_irq_count;
     qp2_op(OP_RUN_KW, 0, 0, KW_MIN, 32'd100);
     run_kw_line(60000, 1000, 0, 64, 1);
-    check_kw("K8 early-stopped probes", 32'h1001_8a80, 32'h000b_0001, 16, 32'h0101_1653, 32'h1ff8_140b);
-    check32("K8 every probe stopped early and interrupted", block_irq_count - block_irq_before, 16);
+    check_kw("K8 early-stopped probes", 32'h1002_5072, 32'h000a_0001, 15, 32'hf113_eaf5, 32'h0ff8_32b9);
+    check32("K8 every probe stopped early and interrupted", block_irq_count - block_irq_before, 15);
     check32("K8 each probe retired at 8 shots", dut.ac_n_used, 8);
 
     // DEBUG VIEWS (ABI 5 map). REG3 mirrors the GET_STATUS word, REG4/REG5 are the view

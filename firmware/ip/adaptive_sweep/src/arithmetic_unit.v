@@ -16,9 +16,9 @@ module arithmetic_unit(
   input [33:0] fb_i,
   input fsub_i,
 
-  input [63:0] pmax_i,
   input dip_i,
   input [63:0] gb_i,
+  input [63:0] worst_i,
   input [3:0] noise_shift_i,
   input [31:0] half_i,
   input [3:0] k_i,
@@ -31,20 +31,20 @@ module arithmetic_unit(
   output [6:0] enc_pos_o,
   output enc_zero_o,
   output [67:0] acc_o,
-  output [66:0] t_o
+  output [63:0] t_o
 );
 
-  localparam S_GRID_END = 5'd6, S_NOISE = 5'd8, S_BAR = 5'd9, S_PLAN2 = 5'd14,
-             S_PLAN3 = 5'd15, S_PLAN4 = 5'd16, S_PLAN7 = 5'd19;
+  localparam S_GRID_END = 5'd5, S_PLAN2 = 5'd11, S_PLAN3 = 5'd12, S_PLAN4 = 5'd13,
+             S_PLAN7 = 5'd16;
 
   reg [67:0] acc;
-  reg [66:0] t;
+  reg [63:0] t;
 
   wire [68:0] palu = {1'b0, pa_i} + {1'b0, psub_i ? ~pb_i : pb_i} + {68'd0, psub_i};
   wire [34:0] falu = {1'b0, fa_i} + {1'b0, fsub_i ? ~fb_i : fb_i} + {34'd0, fsub_i};
 
-  wire [63:0] sh_in = (state_i == S_PLAN7)          ? {32'd0, half_i} :
-                      (state_i == S_NOISE && dip_i) ? ~gb_i           : pmax_i;
+  wire [63:0] sh_in = (state_i == S_PLAN7) ? {32'd0, half_i} :
+                      dip_i                ? ~worst_i        : gb_i;
   wire [3:0] sh_amt = (state_i == S_PLAN7) ? k_i : noise_shift_i;
   wire [63:0] sh_out = sh_in >> sh_amt;
 
@@ -65,13 +65,10 @@ module arithmetic_unit(
         case (state_i)
           S_GRID_END: begin
             acc <= palu[67:0];
-            t <= {sh_out, 3'b000};
+            t <= sh_out;
           end
 
-          S_NOISE:
-            t <= {3'b000, sh_out};
-
-          S_BAR, S_PLAN2, S_PLAN3:
+          S_PLAN2, S_PLAN3:
             acc <= palu[67:0];
 
           S_PLAN4:
